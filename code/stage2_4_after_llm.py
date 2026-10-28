@@ -3,12 +3,150 @@ import json
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List
 
 from mapping import route_and_transform
+from mapping_dicts import SCALAR_GUARD_RULES
 from schemas import MedicalRecordState, StatusDetail, OBHChild, OBHEntry, FetusExam
+import consistency
+
+
+# ---------------- 通用覆盖守卫（配置驱动，无字段名分支） ----------------
+# 行为完全由 mapping_dicts.SCALAR_GUARD_RULES + 下列通用 checker 决定：
+#   新增字段守卫 = 配置表加一行；新增一致性维度 = 注册一个新 checker。
+
+_GWOV_RE = re.compile(r"^(\d{1,2})\+(\d)$")
+
+
+def _gwov_days(value):
+    """'32+4' → 228 天；非数字型孕周返回 None。"""
+    if value is None:
+        return None
+    match = _GWOV_RE.match(str(value).strip())
+    if not match:
+        return None
+    return int(match.group(1)) * 7 + int(match.group(2))
+
+
+def _to_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    match = re.search(r"-?\d+(?:\.\d+)?", str(value))
+    return float(match.group()) if match else None
+
+
+def _parse_date(value, default_year=None):
+    """解析 YYYY-MM-DD / YYYY年M月D日；无年份 MM-DD 按 default_year 补全（仅本次计算）。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    match = re.match(r"^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})", text)
+    if match:
+        return datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    match = (re.match(r"^(\d{1,2})-(\d{1,2})$", text)
+             or re.match(r"^(\d{1,2})月(\d{1,2})[日号]?$", text))
+    if match and default_year:
+        return datetime(int(default_year), int(match.group(1)), int(match.group(2)))
+    return None
+
+
+def _ga_consistent(state, value, rule):
+    """孕周与末次月经/预产期推算是否一致（±tolerance 天）。无日期证据返回 None。"""
+    days = _gwov_days(value)
+    if days is None:
+        return None
+    dov = _parse_date(getattr(state, "dov", None))
+    year = dov.year if dov else None
+    lmp = _parse_date(state.hpi.lmp, year)
+    edd = _parse_date(state.hpi.edd, year)
+    sure_edd = _parse_date(state.hpi.sureEdd, year)
+    refs = []
+    if dov and lmp:
+        refs.append((dov - lmp).days)
+    if dov and edd:
+        refs.append(280 - (edd - dov).days)
+    if dov and sure_edd:
+        refs.append(280 - (sure_edd - dov).days)
+    if not refs:
+        return None
+    tolerance = rule.get("tolerance_days", 14)
+    return any(abs(days - ref) <= tolerance for ref in refs)
+
+
+def _date_before_dov(state, value, rule):
+    dov = _parse_date(getattr(state, "dov", None))
+    incoming = _parse_date(value, dov.year if dov else None)
+    if not dov or not incoming:
+        return None
+    return incoming < dov
+
+
+def _date_after_lmp_within_term(state, value, rule):
+    dov = _parse_date(getattr(state, "dov", None))
+    year = dov.year if dov else None
+    lmp = _parse_date(state.hpi.lmp, year)
+    incoming = _parse_date(value, year)
+    if not incoming:
+        return None
+    if lmp and not (incoming > lmp):
+        return False
+    if dov and not (dov <= incoming <= dov + timedelta(days=300)):
+        return False
+    return True
+
+
+CROSS_CHECKERS = {
+    "ga_vs_dates": _ga_consistent,
+    "before_dov": _date_before_dov,
+    "after_lmp_within_term": _date_after_lmp_within_term,
+}
+
+
+def _log_guard(state, domain, field, existing, incoming, reason):
+    print(f"[一致性守卫] 保留 {domain}.{field}={existing}（拒绝 {incoming}，{reason}）")
+    consistency.record(category="overwrite_guard",
+                       session_id=getattr(state, "sessionId", None),
+                       domain=domain, field=field, existing=str(existing),
+                       incoming=str(incoming), decision="keep_existing", reason=reason)
+
+
+def _overwrite_guard(state, domain, field, existing, incoming):
+    """返回应保留的旧值；None = 允许覆盖（未配置/证据不足时维持现状 last-wins）。"""
+    if existing is None or incoming is None or existing == incoming:
+        return None
+    rule = SCALAR_GUARD_RULES.get((domain, field))
+    if not rule:
+        return None
+    if rule.get("format") == "gwov" and _gwov_days(incoming) is None \
+            and _gwov_days(existing) is not None:
+        _log_guard(state, domain, field, existing, incoming, "gwov_non_numeric")
+        return existing
+    if "range" in rule:
+        number = _to_number(incoming)
+        low, high = rule["range"]
+        if number is None or not (low <= number <= high):
+            _log_guard(state, domain, field, existing, incoming, "range_reject")
+            return existing
+    if "cross" in rule:
+        checker = CROSS_CHECKERS.get(rule["cross"])
+        if checker is not None:
+            new_ok = checker(state, incoming, rule)
+            old_ok = checker(state, existing, rule)
+            if new_ok is False and old_ok is True:
+                _log_guard(state, domain, field, existing, incoming, "cross_consistency")
+                return existing
+    return None
 
 
 class PostStructureStage24:
@@ -117,6 +255,10 @@ class PostStructureStage24:
                                 else:
                                     current_value.extend(value)
                             else:
+                                kept = _overwrite_guard(state, domain, field,
+                                                        current_value, value)
+                                if kept is not None:
+                                    continue
                                 setattr(domain_model, field, value)
                         except Exception as e:
                             msg = e.errors()[0]['msg'] if hasattr(e, 'errors') else str(e)
@@ -188,6 +330,10 @@ class PostStructureStage24:
         if "root" in patch and patch["root"]:
             for field, value in patch["root"].items():
                 if field in ("gravidity", "parity"):
+                    continue
+                kept = _overwrite_guard(state, "root", field,
+                                        getattr(state, field, None), value)
+                if kept is not None:
                     continue
                 setattr(state, field, value)
 

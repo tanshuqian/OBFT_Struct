@@ -15,6 +15,8 @@ from diagnosis_dic import CATEGORIES_MAPPING
 from mapping_dicts import KEY_SYNONYMS
 from mapping_dicts import FETUS_FIELD_SYNONYMS
 from mapping_dicts import FETAL_POSITION_CN_TO_CODE
+from mapping_dicts import CURRENT_STATE_FIELDS, TEMPORAL_MARKERS
+import consistency
 
 # Level 1: 全量静态本体映射
 SCHEMA_MAP = {
@@ -139,6 +141,36 @@ def _expand_schema_map(schema_map: dict) -> dict:
 
 
 SCHEMA_MAP_EXPANDED = _expand_schema_map(SCHEMA_MAP)
+
+
+def resolve_field_target(key: str) -> tuple | None:
+    """key → (domain, field)，复用 SCHEMA_MAP_EXPANDED 精确映射。"""
+    if not key:
+        return None
+    path = SCHEMA_MAP_EXPANDED.get(_normalize_medical_terms(key))
+    if not path:
+        return None
+    domain, _, field = path.rpartition(".")
+    if not domain or not field:
+        return None
+    return (domain, field)
+
+
+def is_historical_mention(text: str, allow_weak: bool = True) -> bool:
+    """历史提及判定：含当前标记 → False（当前语义优先）；含历史标记 → True。
+
+    allow_weak=False 时忽略弱标记（当时/上次/之前），供日期字段使用：
+    "上次月经"指的就是末次月经，不应判为历史。
+    """
+    if not text:
+        return False
+    if any(m in text for m in TEMPORAL_MARKERS["current"]):
+        return False
+    if any(m in text for m in TEMPORAL_MARKERS["historical_strong"]):
+        return True
+    if allow_weak and any(m in text for m in TEMPORAL_MARKERS["historical_weak"]):
+        return True
+    return False
 
 # 未命中 SCHEMA_MAP 时的兜底路由：按 CATEGORIES_MAPPING 判定领域 + 记录到 *Note
 CATEGORY_TO_NODE = {
@@ -897,6 +929,25 @@ def route_and_transform(extracted_tags: list, dov: str) -> dict:
             term_text = _normalize_medical_terms(term_text)
         if isinstance(raw_text, str):
             raw_text = _normalize_medical_terms(raw_text)
+
+        # 通用历史提及路由（配置驱动，全字段同一路径）：
+        # 单值当前状态字段不接受历史数值，统一落域 otherNote，避免历史值覆盖当前值。
+        target = resolve_field_target(key)
+        field_cfg = CURRENT_STATE_FIELDS.get(target) if target else None
+        if (field_cfg and field_cfg.get("kind") == "scalar"
+                and is_historical_mention(f"{term_text} {val} {raw_text}",
+                                          allow_weak=field_cfg.get("weak_markers", True))):
+            note = str(term_text or val or raw_text).strip()
+            if val and str(val) not in note:
+                note = f"{note}（{val}）"
+            note_domain = "hpi" if target[0] == "root" else target[0]  # root 无 otherNote
+            patch_data[note_domain]["otherNote"] = _append_text(
+                patch_data[note_domain].get("otherNote"),
+                f"历史提及[{field_cfg['label']}]：{note}")
+            consistency.record(category="history_route", domain=target[0], field=target[1],
+                               label=field_cfg["label"], value=str(val),
+                               decision="route_to_other_note", reason="historical_mention")
+            continue
 
         if key == "个人史" and term_text:
             key = term_text

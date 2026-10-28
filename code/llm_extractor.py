@@ -1,13 +1,51 @@
 import json
 import os
+import re
 import time
 from openai import OpenAI
+import consistency
 from utils import clean_json_string, dedup_extracted_tags
 
 MODEL_PATH = "/root/autodl-tmp/model/Qwen/Qwen3-14B-FP8/"
 _SYS_PROMPT_DEFAULT = os.path.join(os.path.dirname(__file__), "..", "prompt", "extract_prompt_up_0911_role.txt")
 SYS_PROMPT_FILE = os.getenv("LLM_SYS_PROMPT_FILE", _SYS_PROMPT_DEFAULT)
 USER_PROMPT_FILE = os.path.join(os.path.dirname(__file__), "..", "prompt", "user_prompt.txt")
+SUMMARY_PROMPT_FILE = os.getenv(
+    "LLM_SUMMARY_PROMPT_FILE",
+    os.path.join(os.path.dirname(__file__), "..", "prompt", "summarize_context.txt"),
+)
+SUMMARY_MAX_TOKENS = int(os.getenv("LLM_SUMMARY_MAX_TOKENS", "256"))
+SUMMARY_SYS_PROMPT = "你是产科门诊对话的语义记忆维护器。只输出更新后的记忆文本，禁止输出 JSON 或其他格式。"
+
+SUMMARY_HEADER = "## 前文对话语义记忆（仅供消歧，不是本片事实来源）"
+SUMMARY_CONSTRAINT = (
+    "【使用约束】以上记忆仅用于理解上下文与消歧：不要重复输出其中已有事实，"
+    "也不得因其放弃提取本片明确陈述的事实。"
+)
+SUMMARY_CHUNK_MARKER = "## 本片对话"
+
+
+def _render_summary_block(summary_text: str | None) -> str:
+    body = (summary_text or "").strip()
+    if not body:
+        return ""
+    return f"{SUMMARY_HEADER}\n{body}\n{SUMMARY_CONSTRAINT}\n{SUMMARY_CHUNK_MARKER}\n"
+
+
+def _render_user_prompt(template: str, chunk_text: str, summary_text: str | None) -> str:
+    """单遍替换 {summary}/{chunk_text}，避免正文里恰好出现的占位符被二次替换。"""
+    block = _render_summary_block(summary_text)
+
+    def _repl(match: re.Match) -> str:
+        if match.group(1) == "summary":
+            return block
+        return chunk_text.strip()
+
+    prompt = re.sub(r"\{(summary|chunk_text)\}", _repl, template)
+    if not block:
+        # 摘要为空时去掉占位行留下的空行，渲染结果与旧模板逐字符一致
+        prompt = prompt.lstrip("\n")
+    return prompt
 
 
 def extract_json_array(raw_str: str) -> list:
@@ -47,12 +85,13 @@ class LLMExtractor:
         except Exception:
             return False
 
-    def extract(self, chunk_text: str, return_raw: bool = False) -> tuple:
+    def extract(self, chunk_text: str, return_raw: bool = False, *,
+                summary_text: str | None = None) -> tuple:
 
         with open(USER_PROMPT_FILE, 'r', encoding='utf-8') as f:
             prompt_template = f.read()
 
-        user_prompt = prompt_template.replace("{chunk_text}", chunk_text.strip())
+        user_prompt = _render_user_prompt(prompt_template, chunk_text, summary_text)
 
         messages = [
             {"role": "system", "content": self.sys_prompt},
@@ -78,6 +117,49 @@ class LLMExtractor:
         if return_raw:
             return parsed_data, inference_time, raw_output
         return parsed_data, inference_time
+
+    def update_summary(self, old_summary: str, fragment_text: str) -> tuple:
+        """滚动语义摘要刷新：输入旧记忆 + 本片原文，输出更新后的记忆（纯文本）。
+
+        失败时沿用旧摘要并返回耗时，不中断抽取流程。
+        """
+        try:
+            with open(SUMMARY_PROMPT_FILE, 'r', encoding='utf-8') as f:
+                template = f.read()
+        except OSError as exc:
+            print(f"    [警告] 无法读取摘要 prompt: {exc}")
+            return old_summary, 0.0
+
+        prompt = (template
+                  .replace("{summary}", (old_summary or "").strip())
+                  .replace("{chunk_text}", fragment_text.strip()))
+        messages = [
+            {"role": "system", "content": SUMMARY_SYS_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+
+        start_time = time.time()
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model_name,
+                messages=messages,
+                temperature=0.0,
+                max_tokens=SUMMARY_MAX_TOKENS,
+                extra_body={"stop_token_ids": [151645]},
+            )
+            content = (response.choices[0].message.content or "").strip()
+            elapsed = time.time() - start_time
+            if not content:
+                print("    [警告] 摘要返回为空，沿用旧摘要")
+                consistency.record(category="summary", decision="keep_old", reason="empty_response")
+                return old_summary, elapsed
+            return content, elapsed
+        except Exception as exc:  # noqa: BLE001 - 摘要失败不得中断抽取
+            elapsed = time.time() - start_time
+            print(f"    [警告] 摘要刷新失败，沿用旧摘要: {exc}")
+            consistency.record(category="summary", decision="keep_old",
+                               reason=f"error: {exc}")
+            return old_summary, elapsed
 
 
 

@@ -100,6 +100,75 @@ KEY_SYNONYMS = {
     "advice.doctorName": ["接诊医生", "医生姓名"]
 }
 
+# ---------------- 通用一致性守卫配置（T2） ----------------
+# 所有规则均为纯数据：新增字段只需加一行配置，不改代码。
+
+# 时间语义标记（历史 vs 当前）。当前标记优先：同一文本同时命中两者时按当前处理。
+TEMPORAL_MARKERS = {
+    "historical_strong": ("既往", "历史", "以前", "曾经", "前次", "此前",
+                          "上一胎", "上胎", "前一胎", "上次怀孕", "上次妊娠"),
+    # 弱标记单独成组：日期字段（末次月经/预产期）的"上次月经""上次预产期"
+    # 指的就是同一个对象，不应判为历史提及，见字段配置 weak_markers=False
+    "historical_weak": ("当时", "上次", "之前"),
+    "current": ("现在", "目前", "今天", "此次", "这次", "本次", "当前", "现孕", "本孕"),
+}
+
+# 当前状态字段：命中"历史提及路由"的目标集合。
+# kind="scalar" 参与历史提及路由（历史数值不得覆盖当前值）；
+# kind="status" 不参与路由——既往史/家族史本身就是历史域，"既往"是其正常表述，
+# 路由走反而会丢掉"患者否认既往高血压病史"这类否认事实；其合并语义仍由阳性优先处理。
+CURRENT_STATE_FIELDS = {
+    # root 标量
+    ("root", "gwov"): {"kind": "scalar", "label": "孕周"},
+    ("root", "age"): {"kind": "scalar", "label": "年龄"},
+    ("root", "eddAge"): {"kind": "scalar", "label": "预产期年龄"},
+    ("root", "bmi"): {"kind": "scalar", "label": "BMI"},
+    # 日期（weak_markers=False："上次月经"即末次月经，不判历史）
+    ("hpi", "lmp"): {"kind": "scalar", "label": "末次月经", "weak_markers": False},
+    ("hpi", "edd"): {"kind": "scalar", "label": "预产期", "weak_markers": False},
+    ("hpi", "sureEdd"): {"kind": "scalar", "label": "核定预产期", "weak_markers": False},
+    # 体格检查数值
+    ("physicalExamination", "systolic"): {"kind": "scalar", "label": "收缩压"},
+    ("physicalExamination", "diastolic"): {"kind": "scalar", "label": "舒张压"},
+    ("physicalExamination", "systolic2"): {"kind": "scalar", "label": "收缩压2"},
+    ("physicalExamination", "diastolic2"): {"kind": "scalar", "label": "舒张压2"},
+    ("physicalExamination", "systolic3"): {"kind": "scalar", "label": "收缩压3"},
+    ("physicalExamination", "diastolic3"): {"kind": "scalar", "label": "舒张压3"},
+    ("physicalExamination", "pulse"): {"kind": "scalar", "label": "脉搏"},
+    ("physicalExamination", "heartrate"): {"kind": "scalar", "label": "心率"},
+    ("physicalExamination", "preheight"): {"kind": "scalar", "label": "孕前身高"},
+    ("physicalExamination", "preweight"): {"kind": "scalar", "label": "孕前体重"},
+    ("physicalExamination", "weight"): {"kind": "scalar", "label": "体重"},
+    ("physicalExamination", "bmi"): {"kind": "scalar", "label": "查体BMI"},
+    # 产科专科检查
+    ("gynecologicalExamination", "fundalHeight"): {"kind": "scalar", "label": "宫高"},
+    ("gynecologicalExamination", "waistHip"): {"kind": "scalar", "label": "腹围"},
+    # 三态状态字段：仅登记不路由（见上方说明）
+    ("pmh", "hypertension"): {"kind": "status", "label": "高血压"},
+    ("pmh", "diabetes"): {"kind": "status", "label": "糖尿病"},
+    ("pmh", "thyroidDisease"): {"kind": "status", "label": "甲状腺疾病"},
+    ("pmh", "cardiacDisease"): {"kind": "status", "label": "心脏病"},
+    ("pmh", "infectiousHistory"): {"kind": "status", "label": "传染病史"},
+    ("pmh", "allergyDrug"): {"kind": "status", "label": "药物过敏"},
+    ("pmh", "operationHistory"): {"kind": "status", "label": "手术史"},
+    ("fh", "diabetes"): {"kind": "status", "label": "家族糖尿病"},
+    ("fh", "hypertension"): {"kind": "status", "label": "家族高血压"},
+}
+
+# 覆盖守卫规则：字段被不同值覆盖前先做确定性校验；未配置的字段维持现状 last-wins。
+#   range:  (lo, hi) 数值合理范围，超范围则保留旧值
+#   format: "gwov" 非数字型不覆盖已确认的数字孕周
+#   cross:  跨字段一致性检查器名（见 stage2_4_after_llm.CROSS_CHECKERS）
+SCALAR_GUARD_RULES = {
+    ("root", "gwov"): {"format": "gwov", "cross": "ga_vs_dates", "tolerance_days": 14},
+    ("hpi", "lmp"): {"cross": "before_dov"},
+    ("hpi", "edd"): {"cross": "after_lmp_within_term"},
+    ("root", "age"): {"range": (12, 60)},
+    ("physicalExamination", "preweight"): {"range": (30, 150)},
+    ("physicalExamination", "weight"): {"range": (30, 150)},
+}
+
+
 FETUS_FIELD_SYNONYMS = {
     "fetalHeartRate": ["胎心", "胎心率", "FHR"],
     "fetalPosition": ["胎方位", "胎儿方位", "胎方位如", "胎向", "枕位"],
